@@ -1,5 +1,6 @@
 #include <obs-module.h>
 #include <obs-frontend-api.h>
+#include <inttypes.h>
 #include <util/config-file.h>
 #include <util/platform.h>
 #include <util/threading.h>
@@ -67,6 +68,12 @@ struct source_record_filter_context {
 	bool remove_after_record;
 	long long record_max_seconds;
 	int last_frontend_event;
+	uint64_t next_record_retry_ns;
+	bool has_pending_file_path;
+	char pending_file_path[512];
+	char pending_file_directory[512];
+	char pending_file_formatting[512];
+	char pending_file_format[32];
 };
 
 DARRAY(obs_source_t *) source_record_filters;
@@ -284,12 +291,27 @@ static void start_file_output_task(void *data)
 	struct source_record_filter_context *context = data;
 	if (obs_output_start(context->fileOutput)) {
 		context->start_failures = 0;
+		context->next_record_retry_ns = 0;
+		context->has_pending_file_path = false;
+		context->pending_file_path[0] = '\0';
+		blog(LOG_INFO, "Source Record: recording output started for '%s'",
+		     obs_source_get_name(context->source));
 		if (!context->output_active) {
 			context->output_active = true;
 			obs_source_inc_showing(obs_filter_get_parent(context->source));
 		}
 	} else {
 		context->start_failures++;
+		uint64_t retry_seconds = context->start_failures < 6 ? (1ULL << context->start_failures) : 30ULL;
+		if (retry_seconds > 30)
+			retry_seconds = 30;
+		context->next_record_retry_ns = os_gettime_ns() + retry_seconds * 1000000000ULL;
+		const char *error = obs_output_get_last_error(context->fileOutput);
+		blog(LOG_WARNING,
+		     "Source Record: recording output failed to start for '%s' "
+		     "(attempt %d, retrying in %" PRIu64 " seconds): %s",
+		     obs_source_get_name(context->source), context->start_failures, retry_seconds,
+		     error ? error : "unknown output error");
 	}
 	context->starting_file_output = false;
 }
@@ -389,8 +411,11 @@ static void stop_output_complete_task(void *data)
 	if (source) {
 		struct source_record_filter_context *context = obs_obj_get_data(source);
 		if (context) {
-			if (so->type == OUTPUT_TYPE_FILE)
+			if (so->type == OUTPUT_TYPE_FILE) {
 				context->stopping_file_output = false;
+				context->has_pending_file_path = false;
+				context->pending_file_path[0] = '\0';
+			}
 			else if (so->type == OUTPUT_TYPE_STREAM)
 				context->stopping_stream_output = false;
 			else if (so->type == OUTPUT_TYPE_REPLAY)
@@ -759,13 +784,34 @@ static void start_file_output(struct source_record_filter_context *filter, obs_d
 		return;
 
 	obs_data_t *s = obs_data_create();
-	char path[512];
+	char *path = filter->pending_file_path;
 	const char *format = obs_data_get_string(settings, "rec_format");
-	char *filename =
-		os_generate_formatted_filename(GetFormatExt(format), true, obs_data_get_string(settings, "filename_formatting"));
-	snprintf(path, 512, "%s/%s", obs_data_get_string(settings, "path"), filename);
-	bfree(filename);
-	ensure_directory(path);
+	const char *directory = obs_data_get_string(settings, "path");
+	const char *filename_formatting = obs_data_get_string(settings, "filename_formatting");
+
+	/*
+	 * Keep one timestamped path for an entire logical start attempt. The
+	 * historical 10-failure loop could create up to 10 timestamped folders
+	 * because it generated a new filename on every retry. The pending path
+	 * is retained after a failed start and cleared after success or session
+	 * stop, so retries do not generate new directories or filenames.
+	 */
+	if (!filter->has_pending_file_path ||
+	    strcmp(filter->pending_file_directory, directory) != 0 ||
+	    strcmp(filter->pending_file_formatting, filename_formatting) != 0 ||
+	    strcmp(filter->pending_file_format, format) != 0) {
+		char *filename =
+			os_generate_formatted_filename(GetFormatExt(format), true, filename_formatting);
+		snprintf(path, sizeof(filter->pending_file_path), "%s/%s", directory, filename);
+		bfree(filename);
+		ensure_directory(path);
+		filter->has_pending_file_path = true;
+		snprintf(filter->pending_file_directory, sizeof(filter->pending_file_directory), "%s", directory);
+		snprintf(filter->pending_file_formatting, sizeof(filter->pending_file_formatting), "%s",
+			 filename_formatting);
+		snprintf(filter->pending_file_format, sizeof(filter->pending_file_format), "%s", format);
+	}
+
 	obs_data_set_string(s, "path", path);
 	obs_data_set_string(s, "directory", obs_data_get_string(settings, "path"));
 	obs_data_set_string(s, "format", obs_data_get_string(settings, "filename_formatting"));
@@ -1275,6 +1321,7 @@ static void source_record_filter_update(void *data, obs_data_t *settings)
 	 * rendered in, and allows another attempt at starting the output. */
 	filter->wanted_view_format = get_view_format_settings(settings);
 	filter->start_failures = 0;
+	filter->next_record_retry_ns = 0;
 	if (obs_data_get_bool(settings, "scale")) {
 		const char *res = obs_data_get_string(settings, "resolution");
 		uint32_t width, height;
@@ -1591,6 +1638,14 @@ static void frontend_event(enum obs_frontend_event event, void *data)
 	    event == OBS_FRONTEND_EVENT_VIRTUALCAM_STARTED || event == OBS_FRONTEND_EVENT_VIRTUALCAM_STOPPED ||
 	    event == OBS_FRONTEND_EVENT_RECORDING_PAUSED || event == OBS_FRONTEND_EVENT_RECORDING_UNPAUSED) {
 		context->last_frontend_event = (int)event;
+		if (event == OBS_FRONTEND_EVENT_RECORDING_STARTED)
+			blog(LOG_INFO, "Source Record: frontend recording started");
+		else if (event == OBS_FRONTEND_EVENT_RECORDING_STOPPED)
+			blog(LOG_INFO, "Source Record: frontend recording stopped");
+		else if (event == OBS_FRONTEND_EVENT_STREAMING_STARTED)
+			blog(LOG_INFO, "Source Record: frontend streaming started");
+		else if (event == OBS_FRONTEND_EVENT_STREAMING_STOPPED)
+			blog(LOG_INFO, "Source Record: frontend streaming stopped");
 
 		obs_queue_task(OBS_TASK_GRAPHICS, update_task, data, false);
 	} else if (event == OBS_FRONTEND_EVENT_EXIT || event == OBS_FRONTEND_EVENT_SCRIPTING_SHUTDOWN) {
@@ -1855,10 +1910,22 @@ static void source_record_filter_tick(void *data, float seconds)
 	const bool size_changed = width && height && (context->width != width || context->height != height);
 	/* The pixel format can change as well, e.g. when the custom ffmpeg
 	 * output with alpha is enabled or disabled. */
-	if (context->wanted_view_format == VIDEO_FORMAT_NONE)
-		context->wanted_view_format = get_view_format(context->source);
+	enum video_format previous_wanted_format = context->wanted_view_format;
+	context->wanted_view_format = get_view_format(context->source);
+	if (context->wanted_view_format == VIDEO_FORMAT_NONE) {
+		struct obs_video_info ovi = {0};
+		if (obs_get_video_info(&ovi))
+			context->wanted_view_format = ovi.output_format;
+	}
 	const bool format_changed =
 		context->video_output != NULL && context->view_format != context->wanted_view_format;
+	if (format_changed && previous_wanted_format != context->wanted_view_format) {
+		blog(LOG_INFO,
+		     "Source Record: view format changed for '%s': %s -> %s",
+		     obs_source_get_name(context->source),
+		     get_video_format_name(context->view_format),
+		     get_video_format_name(context->wanted_view_format));
+	}
 
 	if (width && height && !context->video_output) {
 		struct obs_video_info ovi = {0};
@@ -1897,6 +1964,10 @@ static void source_record_filter_tick(void *data, float seconds)
 			ovi.output_height = height;
 			ovi.output_format = context->wanted_view_format;
 
+			if (context->encoder) {
+				obs_encoder_release(context->encoder);
+				context->encoder = NULL;
+			}
 			obs_view_remove(context->view);
 			context->video_output = obs_view_add2(context->view, &ovi);
 			if (context->video_output) {
@@ -1963,20 +2034,10 @@ static void source_record_filter_tick(void *data, float seconds)
 			obs_source_release(background_source);
 
 			if (need_file) {
-				/* Every attempt creates a new timestamped folder on disk, so give
-				 * up after a few tries instead of hammering the start. Changing a
-				 * setting resets the counter. */
-				if (context->start_failures >= 10) {
-					if (context->start_failures == 10) {
-						blog(LOG_ERROR,
-						     "Source Record: could not start the recording output for '%s'. "
-						     "Check the recording settings of the source.",
-						     obs_source_get_name(context->source));
-						context->start_failures++;
-					}
-				} else {
+				const uint64_t now = os_gettime_ns();
+				if (!context->next_record_retry_ns ||
+				    now >= context->next_record_retry_ns)
 					start_file_output(context, s);
-				}
 			}
 			if (need_stream)
 				start_stream_output(context, s);
