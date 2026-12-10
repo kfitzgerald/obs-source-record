@@ -22,8 +22,9 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/version.h.in ${CMAKE_CURRENT_SOURCE_D
 target_sources(${PROJECT_NAME} PRIVATE
 	source-record.c
 	source-record.h
-	source-record-status.cpp
-	source-record-status.h)
+	forms/StatusDialog.cpp
+	forms/StatusDialog.h
+	forms/StatusDialog.ui)
 
 
 if(BUILD_OUT_OF_TREE)
@@ -64,7 +65,10 @@ target_link_libraries(${PROJECT_NAME}
 	OBS::libobs
 	Qt::Widgets)
 
-set_target_properties(${PROJECT_NAME} PROPERTIES AUTOMOC ON)
+set_target_properties(${PROJECT_NAME} PROPERTIES
+	AUTOMOC ON
+	AUTOUIC ON
+	AUTOUIC_SEARCH_PATHS "forms")
 
 if(BUILD_OUT_OF_TREE)
     if(NOT LIB_OUT_DIR)

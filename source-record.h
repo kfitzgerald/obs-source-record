@@ -21,6 +21,7 @@ struct source_record_status {
 	char *audio_name;
 	char *container_format;
 	char *scaled_resolution;
+	char *wanted_view_format;
 	bool filter_enabled;
 	bool record_requested;
 	bool stream_requested;
@@ -36,6 +37,8 @@ struct source_record_status {
 	bool replay_output_stopping;
 	bool encoder_active;
 	bool view_ready;
+	bool view_rebuild_pending;
+	bool encoder_mismatch;
 	uint32_t width;
 	uint32_t height;
 	uint64_t total_frames;

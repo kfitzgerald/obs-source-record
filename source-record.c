@@ -84,6 +84,21 @@ static void *vendor;
 static const char *get_encoder_id(obs_data_t *settings);
 static bool use_custom_ffmpeg_output(obs_data_t *settings);
 
+static void get_filter_log_name(struct source_record_filter_context *context, char *name, size_t size)
+{
+	if (!context || !context->source) {
+		snprintf(name, size, "unknown");
+		return;
+	}
+	obs_source_t *parent = obs_filter_get_parent(context->source);
+	const char *source_name = parent ? obs_source_get_name(parent) : NULL;
+	const char *filter_name = obs_source_get_name(context->source);
+	if (source_name && *source_name)
+		snprintf(name, size, "%s / %s", source_name, filter_name);
+	else
+		snprintf(name, size, "%s", filter_name);
+}
+
 size_t source_record_status_count(void)
 {
 	return source_record_filters.num;
@@ -104,6 +119,7 @@ void source_record_status_free(struct source_record_status *status)
 	bfree(status->audio_name);
 	bfree(status->container_format);
 	bfree(status->scaled_resolution);
+	bfree(status->wanted_view_format);
 	memset(status, 0, sizeof(*status));
 }
 
@@ -145,6 +161,13 @@ bool source_record_status_get(size_t index, struct source_record_status *status)
 	status->replay_output_stopping = context->stopping_replay_output;
 	status->encoder_active = context->encoder ? obs_encoder_active(context->encoder) : false;
 	status->view_ready = context->video_output != NULL;
+	status->view_rebuild_pending = context->restart;
+	status->encoder_mismatch =
+		(context->encoder && context->video_output &&
+		 obs_encoder_video(context->encoder) != context->video_output) ||
+		(context->view_format != VIDEO_FORMAT_NONE &&
+		 context->wanted_view_format != VIDEO_FORMAT_NONE &&
+		 context->view_format != context->wanted_view_format);
 	status->width = context->width;
 	status->height = context->height;
 	status->start_failures = context->start_failures;
@@ -152,6 +175,9 @@ bool source_record_status_get(size_t index, struct source_record_status *status)
 
 	if (context->view_format != VIDEO_FORMAT_NONE)
 		status->view_format = bstrdup(get_video_format_name(context->view_format));
+	if (context->wanted_view_format != VIDEO_FORMAT_NONE)
+		status->wanted_view_format =
+			bstrdup(get_video_format_name(context->wanted_view_format));
 
 	obs_data_t *source_settings = obs_source_get_settings(context->source);
 	if (source_settings) {
@@ -545,6 +571,8 @@ static const char *GetFormatExt(const char *format)
 static void start_file_output_task(void *data)
 {
 	struct source_record_filter_context *context = data;
+	char filter_name[512];
+	get_filter_log_name(context, filter_name, sizeof(filter_name));
 	if (obs_output_start(context->fileOutput)) {
 		context->start_failures = 0;
 		context->next_record_retry_ns = 0;
@@ -554,8 +582,7 @@ static void start_file_output_task(void *data)
 		dstr_free(&context->pending_file_formatting);
 		dstr_free(&context->pending_file_format);
 		dstr_free(&context->current_file_path);
-		blog(LOG_INFO, "Source Record: recording output started for '%s'",
-		     obs_source_get_name(context->source));
+		blog(LOG_INFO, "Source Record: recording output started for '%s'", filter_name);
 		if (!context->output_active) {
 			context->output_active = true;
 			obs_source_inc_showing(obs_filter_get_parent(context->source));
@@ -570,7 +597,7 @@ static void start_file_output_task(void *data)
 		blog(LOG_WARNING,
 		     "Source Record: recording output failed to start for '%s' "
 		     "(attempt %d, retrying in %" PRIu64 " seconds): %s",
-		     obs_source_get_name(context->source), context->start_failures, retry_seconds,
+		     filter_name, context->start_failures, retry_seconds,
 		     error ? error : "unknown output error");
 	}
 	context->starting_file_output = false;
@@ -627,6 +654,10 @@ static void source_record_file_changed(void *data, calldata_t *cd)
 	if (!next_file)
 		return;
 	dstr_copy(&context->current_file_path, next_file);
+	char filter_name[512];
+	get_filter_log_name(context, filter_name, sizeof(filter_name));
+	blog(LOG_INFO, "Source Record: split file changed for '%s': %s",
+	     filter_name, next_file);
 }
 
 static void source_record_replay_saved(void *data, calldata_t *cd)
@@ -734,7 +765,11 @@ static void *stop_output_thread_func(void *data)
 					forced = true;
 				}
 				if (forced && (os_gettime_ns() - start_time > 10000000000ULL)) {
-					blog(LOG_WARNING, "Source Record: output timed out waiting to stop");
+					char filter_name[512];
+					get_filter_log_name(so->context, filter_name, sizeof(filter_name));
+					blog(LOG_WARNING,
+					     "Source Record: output timed out waiting to stop for '%s'",
+					     filter_name);
 					break;
 				}
 			}
@@ -844,7 +879,11 @@ static void stop_output_sync(struct source_record_filter_context *context, obs_o
 		while (obs_output_active(output)) {
 			os_sleep_ms(10);
 			if (os_gettime_ns() - start_time > 5000000000ULL) {
-				blog(LOG_WARNING, "Source Record: synchronous stop timed out");
+				char filter_name[512];
+				get_filter_log_name(context, filter_name, sizeof(filter_name));
+				blog(LOG_WARNING,
+				     "Source Record: synchronous stop timed out for '%s'",
+				     filter_name);
 				break;
 			}
 		}
@@ -1417,8 +1456,11 @@ static void update_encoder(struct source_record_filter_context *filter, obs_data
 	const char *enc_id = get_encoder_id(settings);
 	const bool need_new_encoder = !filter->encoder || strcmp(obs_encoder_get_id(filter->encoder), enc_id) != 0;
 	if (need_obs_encoder && custom && obs_data_get_bool(settings, "ff_alpha")) {
+		char filter_name[512];
+		get_filter_log_name(filter, filter_name, sizeof(filter_name));
 		blog(LOG_WARNING,
-		     "Source Record: Alpha recording (BGRA) is not supported with standard OBS streaming or replay buffer encoders. Streaming or replay buffer may fail.");
+		     "Source Record: Alpha recording (BGRA) is not supported with standard OBS streaming or replay buffer encoders for '%s'. Streaming or replay buffer may fail.",
+		     filter_name);
 	}
 	if (!need_obs_encoder) {
 		/* No active output needs a standard OBS video encoder. Drop one
@@ -1919,14 +1961,16 @@ static void frontend_event(enum obs_frontend_event event, void *data)
 	    event == OBS_FRONTEND_EVENT_VIRTUALCAM_STARTED || event == OBS_FRONTEND_EVENT_VIRTUALCAM_STOPPED ||
 	    event == OBS_FRONTEND_EVENT_RECORDING_PAUSED || event == OBS_FRONTEND_EVENT_RECORDING_UNPAUSED) {
 		context->last_frontend_event = (int)event;
+		char filter_name[512];
+		get_filter_log_name(context, filter_name, sizeof(filter_name));
 		if (event == OBS_FRONTEND_EVENT_RECORDING_STARTED)
-			blog(LOG_INFO, "Source Record: frontend recording started");
+			blog(LOG_INFO, "Source Record: frontend recording started for '%s'", filter_name);
 		else if (event == OBS_FRONTEND_EVENT_RECORDING_STOPPED)
-			blog(LOG_INFO, "Source Record: frontend recording stopped");
+			blog(LOG_INFO, "Source Record: frontend recording stopped for '%s'", filter_name);
 		else if (event == OBS_FRONTEND_EVENT_STREAMING_STARTED)
-			blog(LOG_INFO, "Source Record: frontend streaming started");
+			blog(LOG_INFO, "Source Record: frontend streaming started for '%s'", filter_name);
 		else if (event == OBS_FRONTEND_EVENT_STREAMING_STOPPED)
-			blog(LOG_INFO, "Source Record: frontend streaming stopped");
+			blog(LOG_INFO, "Source Record: frontend streaming stopped for '%s'", filter_name);
 
 		obs_queue_task(OBS_TASK_GRAPHICS, update_task, data, false);
 	} else if (event == OBS_FRONTEND_EVENT_EXIT || event == OBS_FRONTEND_EVENT_SCRIPTING_SHUTDOWN) {
@@ -2202,9 +2246,11 @@ static void source_record_filter_tick(void *data, float seconds)
 	const bool format_changed =
 		context->video_output != NULL && context->view_format != context->wanted_view_format;
 	if (format_changed && previous_wanted_format != context->wanted_view_format) {
+		char filter_name[512];
+		get_filter_log_name(context, filter_name, sizeof(filter_name));
 		blog(LOG_INFO,
 		     "Source Record: view format changed for '%s': %s -> %s",
-		     obs_source_get_name(context->source),
+		     filter_name,
 		     get_video_format_name(context->view_format),
 		     get_video_format_name(context->wanted_view_format));
 	}

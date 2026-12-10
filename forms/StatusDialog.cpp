@@ -1,31 +1,67 @@
-#include "source-record-status.h"
+#include "StatusDialog.h"
 #include "source-record.h"
+#include "ui_StatusDialog.h"
 
 #include <obs-frontend-api.h>
 #include <obs-module.h>
 #include <util/platform.h>
 
 #include <QAction>
+#include <QApplication>
+#include <QDateTime>
+#include <QDesktopServices>
+#include <QFileInfo>
 #include <QHeaderView>
 #include <QMainWindow>
+#include <QPlainTextEdit>
+#include <QPainter>
 #include <QPushButton>
+#include <QStyle>
 #include <QTableWidget>
+#include <QToolButton>
+#include <QTextCursor>
 #include <QTimer>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 
 namespace {
-SourceRecordStatusDialog *status_dialog = nullptr;
+StatusDialog *status_dialog = nullptr;
 QAction *status_action = nullptr;
+
+static QIcon getGroupFolderIcon()
+{
+	QPixmap pixmap(":/res/images/sources/group.svg");
+	pixmap = pixmap.scaled(QSize(16, 16), Qt::KeepAspectRatio, Qt::SmoothTransformation);
+	if (pixmap.isNull())
+		return QIcon();
+
+	QColor foreground = QApplication::palette().color(QPalette::WindowText);
+	QPainter painter(&pixmap);
+	painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+	painter.fillRect(pixmap.rect(), foreground);
+	painter.end();
+	return QIcon(pixmap);
+}
 }
 
-SourceRecordStatusDialog::SourceRecordStatusDialog(QWidget *parent)
-	: QDialog(parent)
+StatusDialog::StatusDialog(QWidget *parent)
+	: QDialog(parent),
+	  ui(new Ui::StatusDialog)
 {
+	ui->setupUi(this);
 	setWindowTitle(obs_module_text("SourceRecordStatus"));
 	resize(1400, 420);
 
-	table_ = new QTableWidget(this);
+	table_ = ui->statusTable;
+	history_ = ui->historyTextEdit;
+	ui->historyTextEdit->setPlaceholderText(
+		obs_module_text("SourceRecordStatusHistory"));
+	ui->clearHistoryButton->setText(
+		obs_module_text("SourceRecordStatusClearHistory"));
+	connect(ui->clearHistoryButton, &QPushButton::clicked, this, [this]() {
+		history_->clear();
+	});
 	table_->setColumnCount(13);
 	table_->setHorizontalHeaderLabels({
 		obs_module_text("SourceRecordStatusControls"),
@@ -59,31 +95,42 @@ SourceRecordStatusDialog::SourceRecordStatusDialog(QWidget *parent)
 	table_->verticalHeader()->setVisible(false);
 	table_->setAlternatingRowColors(true);
 
-	auto *layout = new QVBoxLayout(this);
-	layout->setContentsMargins(8, 8, 8, 8);
-	layout->addWidget(table_);
-
 	timer_ = new QTimer(this);
 	timer_->setInterval(2000);
-	connect(timer_, &QTimer::timeout, this, &SourceRecordStatusDialog::refresh);
+	connect(timer_, &QTimer::timeout, this, &StatusDialog::refresh);
 	timer_->start();
 
 	refresh();
 }
 
-SourceRecordStatusDialog::~SourceRecordStatusDialog()
+StatusDialog::~StatusDialog()
 {
 	timer_->stop();
+	delete ui;
 }
 
-void SourceRecordStatusDialog::ToggleShowHide()
+void StatusDialog::appendHistory(const QString &entry)
+{
+	if (!history_)
+		return;
+	history_->appendPlainText(
+		QDateTime::currentDateTime().toString("HH:mm:ss") + "  " + entry);
+	if (history_->blockCount() > 200)
+		history_->clear();
+	QTextCursor cursor = history_->textCursor();
+	cursor.movePosition(QTextCursor::End);
+	history_->setTextCursor(cursor);
+	history_->ensureCursorVisible();
+}
+
+void StatusDialog::ToggleShowHide()
 {
 	setVisible(!isVisible());
 	if (isVisible())
 		refresh();
 }
 
-void SourceRecordStatusDialog::refresh()
+void StatusDialog::refresh()
 {
 	const size_t count = source_record_status_count();
 	table_->setRowCount(static_cast<int>(count));
@@ -190,7 +237,13 @@ void SourceRecordStatusDialog::refresh()
 		table_->setItem(static_cast<int>(i), 10, new QTableWidgetItem(container));
 		table_->setItem(static_cast<int>(i), 11, new QTableWidgetItem(frames));
 		QString outputFile;
-		if (status.last_error && *status.last_error) {
+		if (status.view_rebuild_pending) {
+			outputFile = QString::fromUtf8(
+				obs_module_text("SourceRecordStatusRebuilding"));
+		} else if (status.encoder_mismatch) {
+			outputFile = QString::fromUtf8(
+				obs_module_text("SourceRecordStatusEncoderMismatch"));
+		} else if (status.last_error && *status.last_error) {
 			outputFile = QString::fromUtf8(
 					     obs_module_text("SourceRecordStatusError"))
 				     + ": ";
@@ -198,9 +251,14 @@ void SourceRecordStatusDialog::refresh()
 		} else if (!path.isEmpty()) {
 			outputFile = path;
 		} else if (status.record_requested && status.start_failures > 0) {
+			uint64_t now = os_gettime_ns();
+			uint64_t seconds = 0;
+			if (status.next_retry_ns > now)
+				seconds = (status.next_retry_ns - now + 999'999'999ULL) / 1'000'000'000ULL;
 			outputFile = QString::fromUtf8(
-					     obs_module_text("SourceRecordStatusRetrying"))
-				     .arg(status.start_failures);
+					     obs_module_text("SourceRecordStatusRetryingCountdown"))
+				     .arg(status.start_failures)
+				     .arg(seconds);
 		} else if (status.record_requested) {
 			outputFile = QString::fromUtf8(
 				obs_module_text("SourceRecordStatusWaiting"));
@@ -216,21 +274,103 @@ void SourceRecordStatusDialog::refresh()
 			outputFileItem->setForeground(QColor(231, 76, 60));
 		table_->setItem(static_cast<int>(i), 12, outputFileItem);
 
+		QString historyKey = source + "|" + filter;
+		QString errorText = status.last_error
+					    ? QString::fromUtf8(status.last_error)
+					    : QString();
+		QString state =
+			QString("%1|%2|%3|%4|%5|%6|%7|%8")
+				.arg(status.filter_enabled ? 1 : 0)
+				.arg(status.file_output_active ? 1 : 0)
+				.arg(status.stream_output_active ? 1 : 0)
+				.arg(status.replay_output_active ? 1 : 0)
+				.arg(status.view_rebuild_pending ? 1 : 0)
+				.arg(status.encoder_mismatch ? 1 : 0)
+				.arg(status.start_failures)
+				.arg(errorText);
+		QString previous = previousState_.value(historyKey);
+		if (!previous.isEmpty()) {
+			QStringList old = previous.split('|');
+			if (old.size() >= 8) {
+				QString historyName = source + " \u2192 " + filter;
+				if (old[0].toInt() != (status.filter_enabled ? 1 : 0))
+					appendHistory(historyName + ": " +
+						      QString(status.filter_enabled
+								      ? obs_module_text("SourceRecordStatusEnabled")
+								      : obs_module_text("SourceRecordStatusDisabled")));
+				if (old[1].toInt() != (status.file_output_active ? 1 : 0))
+					appendHistory(historyName + ": " +
+						      QString(status.file_output_active
+								      ? obs_module_text("SourceRecordStatusRecordingActive")
+								      : obs_module_text("SourceRecordStatusStopped")));
+				if (old[2].toInt() != (status.stream_output_active ? 1 : 0))
+					appendHistory(historyName + ": " +
+						      QString(status.stream_output_active
+								      ? obs_module_text("SourceRecordStatusStreamingActive")
+								      : obs_module_text("SourceRecordStatusStopped")));
+				if (old[3].toInt() != (status.replay_output_active ? 1 : 0))
+					appendHistory(historyName + ": " +
+						      QString(status.replay_output_active
+								      ? obs_module_text("SourceRecordStatusActive")
+								      : obs_module_text("SourceRecordStatusStopped")));
+				if (old[4].toInt() != (status.view_rebuild_pending ? 1 : 0) &&
+				    status.view_rebuild_pending)
+					appendHistory(historyName + ": " +
+						      QString::fromUtf8(obs_module_text(
+							      "SourceRecordStatusRebuilding")));
+				if (old[5].toInt() != (status.encoder_mismatch ? 1 : 0) &&
+				    status.encoder_mismatch)
+					appendHistory(historyName + ": " +
+						      QString::fromUtf8(obs_module_text(
+							      "SourceRecordStatusEncoderMismatch")));
+				if (old[7] != errorText && !errorText.isEmpty())
+					appendHistory(historyName + ": " +
+						      QString::fromUtf8(obs_module_text(
+							      "SourceRecordStatusError")) +
+						      ": " + errorText);
+			}
+		}
+		previousState_[historyKey] = state;
+
 		auto *controls = new QWidget(table_);
 		auto *controlsLayout = new QHBoxLayout(controls);
 		controlsLayout->setContentsMargins(2, 2, 2, 2);
 		controlsLayout->setSpacing(2);
 
-		auto *toggle = new QPushButton(
-			status.filter_enabled
+		auto *toggle = new QToolButton(controls);
+		auto *split = new QToolButton(controls);
+		auto *folder = new QToolButton(controls);
+
+		folder->setIcon(getGroupFolderIcon());
+		folder->setIconSize(QSize(16, 16));
+		folder->setText(QString());
+		folder->setToolTip(obs_module_text("SourceRecordStatusOpenFolder"));
+
+
+		toggle->setText(status.filter_enabled
 				? obs_module_text("SourceRecordStatusDisable")
-				: obs_module_text("SourceRecordStatusEnable"),
-			controls);
-		auto *split = new QPushButton(obs_module_text("SourceRecordStatusSplit"), controls);
-		toggle->setStyleSheet("QPushButton { padding: 4px 8px; }");
-		split->setStyleSheet("QPushButton { padding: 4px 8px; }");
+				: obs_module_text("SourceRecordStatusEnable"));
+		toggle->setToolButtonStyle(Qt::ToolButtonTextOnly);
+		toggle->setCheckable(true);
+		toggle->setChecked(status.file_output_active ||
+				  status.stream_output_active ||
+				  status.replay_output_active);
+
+		split->setText(obs_module_text("SourceRecordStatusSplit"));
+		split->setToolButtonStyle(Qt::ToolButtonTextOnly);
+
+		toggle->setMinimumWidth(80);
+		split->setMinimumWidth(52);
+		folder->setFixedSize(34, 34);
+
+		toggle->setFixedHeight(34);
+		split->setFixedHeight(34);
+
+                controls->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+		controlsLayout->setAlignment(Qt::AlignVCenter);
 
 		split->setEnabled(status.file_output_active);
+		folder->setEnabled(!path.isEmpty());
 
 		connect(toggle, &QPushButton::clicked, [i, status]() {
 			if (status.filter_enabled)
@@ -238,12 +378,21 @@ void SourceRecordStatusDialog::refresh()
 			else
 				source_record_status_start(i);
 		});
-		connect(split, &QPushButton::clicked, [i]() {
-			source_record_status_split(i);
+		connect(split, &QPushButton::clicked, [i, source, filter, this]() {
+			if (source_record_status_split(i))
+				appendHistory(source + " \u2192 " + filter + ": " +
+					      QString::fromUtf8(obs_module_text(
+						      "SourceRecordStatusSplitRequested")));
+		});
+		connect(folder, &QPushButton::clicked, [path]() {
+			if (!path.isEmpty())
+				QDesktopServices::openUrl(
+					QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
 		});
 
 		controlsLayout->addWidget(toggle);
 		controlsLayout->addWidget(split);
+		controlsLayout->addWidget(folder);
 		table_->setCellWidget(static_cast<int>(i), 0, controls);
 
 		source_record_status_free(&status);
@@ -256,7 +405,7 @@ extern "C" void source_record_status_ui_init(void)
 {
 	obs_frontend_push_ui_translation(obs_module_get_string);
 	auto *main_window = static_cast<QMainWindow *>(obs_frontend_get_main_window());
-	status_dialog = new SourceRecordStatusDialog(main_window);
+	status_dialog = new StatusDialog(main_window);
 
 	status_action =
 		static_cast<QAction *>(
