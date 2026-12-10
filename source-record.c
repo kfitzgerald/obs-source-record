@@ -70,10 +70,10 @@ struct source_record_filter_context {
 	int last_frontend_event;
 	uint64_t next_record_retry_ns;
 	bool has_pending_file_path;
-	char pending_file_path[512];
-	char pending_file_directory[512];
-	char pending_file_formatting[512];
-	char pending_file_format[32];
+	struct dstr pending_file_path;
+	struct dstr pending_file_directory;
+	struct dstr pending_file_formatting;
+	struct dstr pending_file_format;
 };
 
 DARRAY(obs_source_t *) source_record_filters;
@@ -293,7 +293,10 @@ static void start_file_output_task(void *data)
 		context->start_failures = 0;
 		context->next_record_retry_ns = 0;
 		context->has_pending_file_path = false;
-		context->pending_file_path[0] = '\0';
+		dstr_free(&context->pending_file_path);
+		dstr_free(&context->pending_file_directory);
+		dstr_free(&context->pending_file_formatting);
+		dstr_free(&context->pending_file_format);
 		blog(LOG_INFO, "Source Record: recording output started for '%s'",
 		     obs_source_get_name(context->source));
 		if (!context->output_active) {
@@ -414,7 +417,10 @@ static void stop_output_complete_task(void *data)
 			if (so->type == OUTPUT_TYPE_FILE) {
 				context->stopping_file_output = false;
 				context->has_pending_file_path = false;
-				context->pending_file_path[0] = '\0';
+				dstr_free(&context->pending_file_path);
+				dstr_free(&context->pending_file_directory);
+				dstr_free(&context->pending_file_formatting);
+				dstr_free(&context->pending_file_format);
 			}
 			else if (so->type == OUTPUT_TYPE_STREAM)
 				context->stopping_stream_output = false;
@@ -784,7 +790,6 @@ static void start_file_output(struct source_record_filter_context *filter, obs_d
 		return;
 
 	obs_data_t *s = obs_data_create();
-	char *path = filter->pending_file_path;
 	const char *format = obs_data_get_string(settings, "rec_format");
 	const char *directory = obs_data_get_string(settings, "path");
 	const char *filename_formatting = obs_data_get_string(settings, "filename_formatting");
@@ -797,22 +802,22 @@ static void start_file_output(struct source_record_filter_context *filter, obs_d
 	 * stop, so retries do not generate new directories or filenames.
 	 */
 	if (!filter->has_pending_file_path ||
-	    strcmp(filter->pending_file_directory, directory) != 0 ||
-	    strcmp(filter->pending_file_formatting, filename_formatting) != 0 ||
-	    strcmp(filter->pending_file_format, format) != 0) {
+	    dstr_cmp(&filter->pending_file_directory, directory) != 0 ||
+	    dstr_cmp(&filter->pending_file_formatting, filename_formatting) != 0 ||
+	    dstr_cmp(&filter->pending_file_format, format) != 0) {
 		char *filename =
 			os_generate_formatted_filename(GetFormatExt(format), true, filename_formatting);
-		snprintf(path, sizeof(filter->pending_file_path), "%s/%s", directory, filename);
+		dstr_printf(&filter->pending_file_path, "%s/%s", directory, filename);
 		bfree(filename);
-		ensure_directory(path);
 		filter->has_pending_file_path = true;
-		snprintf(filter->pending_file_directory, sizeof(filter->pending_file_directory), "%s", directory);
-		snprintf(filter->pending_file_formatting, sizeof(filter->pending_file_formatting), "%s",
-			 filename_formatting);
-		snprintf(filter->pending_file_format, sizeof(filter->pending_file_format), "%s", format);
+		dstr_copy(&filter->pending_file_directory, directory);
+		dstr_copy(&filter->pending_file_formatting, filename_formatting);
+		dstr_copy(&filter->pending_file_format, format);
 	}
 
-	obs_data_set_string(s, "path", path);
+	if (filter->pending_file_path.array)
+		ensure_directory(filter->pending_file_path.array);
+	obs_data_set_string(s, "path", filter->pending_file_path.array);
 	obs_data_set_string(s, "directory", obs_data_get_string(settings, "path"));
 	obs_data_set_string(s, "format", obs_data_get_string(settings, "filename_formatting"));
 	obs_data_set_string(s, "extension", GetFormatExt(format));
@@ -831,7 +836,7 @@ static void start_file_output(struct source_record_filter_context *filter, obs_d
 		output_id = "ffmpeg_output";
 		/* The ffmpeg output encodes and muxes on its own, so it takes the
 		 * encoder and container settings directly instead of OBS encoders. */
-		obs_data_set_string(s, "url", path);
+		obs_data_set_string(s, "url", filter->pending_file_path.array);
 		obs_data_set_string(s, "format_name", get_ffmpeg_format_name(format));
 		const char *video_encoder = get_ffmpeg_video_encoder(obs_data_get_string(settings, "ff_video_encoder"));
 		obs_data_set_string(s, "video_encoder", video_encoder);
@@ -1746,6 +1751,10 @@ static void source_record_filter_destroy(void *data)
 		context->view = NULL;
 	}
 
+	dstr_free(&context->pending_file_path);
+	dstr_free(&context->pending_file_directory);
+	dstr_free(&context->pending_file_formatting);
+	dstr_free(&context->pending_file_format);
 	context->source = NULL;
 	bfree(context);
 }
