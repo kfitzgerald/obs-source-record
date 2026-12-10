@@ -7,6 +7,7 @@
 #include <util/dstr.h>
 #include "version.h"
 #include "obs-websocket-api.h"
+#include "source-record.h"
 
 #ifndef _WIN32
 #include <dlfcn.h>
@@ -79,6 +80,216 @@ struct source_record_filter_context {
 DARRAY(obs_source_t *) source_record_filters;
 
 static void *vendor;
+static const char *get_encoder_id(obs_data_t *settings);
+static bool use_custom_ffmpeg_output(obs_data_t *settings);
+
+size_t source_record_status_count(void)
+{
+	return source_record_filters.num;
+}
+
+void source_record_status_free(struct source_record_status *status)
+{
+	if (!status)
+		return;
+	bfree(status->source_name);
+	bfree(status->parent_name);
+	bfree(status->filter_name);
+	bfree(status->output_path);
+	bfree(status->last_error);
+	bfree(status->view_format);
+	bfree(status->encoder_name);
+	bfree(status->encoder_codec);
+	bfree(status->audio_name);
+	bfree(status->container_format);
+	bfree(status->scaled_resolution);
+	memset(status, 0, sizeof(*status));
+}
+
+bool source_record_status_get(size_t index, struct source_record_status *status)
+{
+	if (!status || index >= source_record_filters.num)
+		return false;
+
+	memset(status, 0, sizeof(*status));
+	obs_source_t *filter = source_record_filters.array[index];
+	if (!filter)
+		return false;
+
+	struct source_record_filter_context *context = obs_obj_get_data(filter);
+	if (!context)
+		return false;
+
+	status->filter_name = bstrdup(obs_source_get_name(filter));
+	status->source_name = bstrdup(obs_source_get_name(filter));
+
+	obs_source_t *parent = obs_filter_get_parent(context->source);
+	if (parent) {
+		status->parent_name = bstrdup(obs_source_get_name(parent));
+		status->source_name = bstrdup(obs_source_get_name(parent));
+	}
+
+	status->filter_enabled = obs_source_enabled(filter);
+	status->record_requested = context->record;
+	status->stream_requested = context->stream;
+	status->replay_requested = context->replayBuffer;
+	status->file_output_active = context->fileOutput ? obs_output_active(context->fileOutput) : false;
+	status->file_output_starting = context->starting_file_output;
+	status->file_output_stopping = context->stopping_file_output;
+	status->stream_output_active = context->streamOutput ? obs_output_active(context->streamOutput) : false;
+	status->stream_output_starting = context->starting_stream_output;
+	status->stream_output_stopping = context->stopping_stream_output;
+	status->replay_output_active = context->replayOutput ? obs_output_active(context->replayOutput) : false;
+	status->replay_output_starting = context->starting_replay_output;
+	status->replay_output_stopping = context->stopping_replay_output;
+	status->encoder_active = context->encoder ? obs_encoder_active(context->encoder) : false;
+	status->view_ready = context->video_output != NULL;
+	status->width = context->width;
+	status->height = context->height;
+	status->start_failures = context->start_failures;
+	status->next_retry_ns = context->next_record_retry_ns;
+
+	if (context->view_format != VIDEO_FORMAT_NONE)
+		status->view_format = bstrdup(get_video_format_name(context->view_format));
+
+	obs_data_t *source_settings = obs_source_get_settings(context->source);
+	if (source_settings) {
+		const char *container = obs_data_get_string(source_settings, "rec_format");
+		if (container && *container)
+			status->container_format = bstrdup(container);
+
+		if (obs_data_get_bool(source_settings, "scale")) {
+			struct dstr scaled;
+			dstr_init_copy(&scaled, "");
+			dstr_printf(&scaled, "%dx%d",
+				    (int)obs_data_get_int(source_settings, "width"),
+				    (int)obs_data_get_int(source_settings, "height"));
+			status->scaled_resolution = bstrdup(scaled.array);
+			dstr_free(&scaled);
+		}
+
+		if (use_custom_ffmpeg_output(source_settings)) {
+			const char *video_encoder =
+				obs_data_get_string(source_settings, "ff_video_encoder");
+			const char *audio_encoder =
+				obs_data_get_string(source_settings, "ff_audio_encoder");
+			const int audio_bitrate =
+				(int)obs_data_get_int(source_settings, "ff_audio_bitrate");
+
+			status->encoder_name = bstrdup("FFmpeg");
+			if (!video_encoder)
+				video_encoder = "prores";
+			if (strcmp(video_encoder, "prores") == 0 ||
+			    strcmp(video_encoder, "prores_ks") == 0) {
+				status->encoder_codec =
+					obs_data_get_bool(source_settings, "ff_alpha")
+						? bstrdup("ProRes 4444")
+						: bstrdup("ProRes 422");
+			} else if (strcmp(video_encoder, "libx264") == 0) {
+				status->encoder_codec = bstrdup("H.264");
+			} else {
+				status->encoder_codec = bstrdup(video_encoder);
+			}
+
+			struct dstr audio;
+			dstr_init_copy(&audio, audio_encoder ? audio_encoder : "AAC");
+			if (audio_bitrate > 0)
+				dstr_catf(&audio, " / %d kbps", audio_bitrate);
+			const bool different_audio =
+				obs_data_get_bool(source_settings, "different_audio");
+			const int audio_track =
+				different_audio ? (int)obs_data_get_int(source_settings, "audio_track") : 0;
+			if (audio_track > 0)
+				dstr_catf(&audio, " / Track %d", audio_track);
+			else if (audio_track == AUDIO_TRACK_ALL)
+				dstr_cat(&audio, " / All tracks");
+			else if (audio_track == AUDIO_TRACK_CUSTOM)
+				dstr_cat(&audio, " / Custom tracks");
+			else
+				dstr_cat(&audio, " / Master");
+			status->audio_name = bstrdup(audio.array);
+			dstr_free(&audio);
+		} else {
+			const char *encoder_id = get_encoder_id(source_settings);
+			const char *encoder_display =
+				encoder_id ? obs_encoder_get_display_name(encoder_id) : NULL;
+			status->encoder_name = bstrdup(
+				encoder_display && *encoder_display ? encoder_display : "Unknown");
+
+			const char *audio_id =
+				obs_data_get_string(source_settings, "audio_encoder");
+			if (!audio_id || !*audio_id)
+				audio_id = "ffmpeg_aac";
+			const char *audio_display =
+				obs_encoder_get_display_name(audio_id);
+			status->audio_name = bstrdup(
+				audio_display && *audio_display ? audio_display : audio_id);
+
+			const int audio_bitrate =
+				(int)obs_data_get_int(source_settings, "audio_bitrate");
+			if (audio_bitrate > 0) {
+				struct dstr audio;
+				dstr_init_copy(&audio, status->audio_name);
+				dstr_catf(&audio, " / %d kbps", audio_bitrate);
+				bfree(status->audio_name);
+				status->audio_name = bstrdup(audio.array);
+				dstr_free(&audio);
+			}
+			const bool different_audio =
+				obs_data_get_bool(source_settings, "different_audio");
+			const int audio_track =
+				different_audio ? (int)obs_data_get_int(source_settings, "audio_track") : 0;
+			struct dstr audio_track_text;
+			dstr_init_copy(&audio_track_text, status->audio_name);
+			if (audio_track > 0)
+				dstr_catf(&audio_track_text, " / Track %d", audio_track);
+			else if (audio_track == AUDIO_TRACK_ALL)
+				dstr_cat(&audio_track_text, " / All tracks");
+			else if (audio_track == AUDIO_TRACK_CUSTOM)
+				dstr_cat(&audio_track_text, " / Custom tracks");
+			else
+				dstr_cat(&audio_track_text, " / Master");
+			bfree(status->audio_name);
+			status->audio_name = bstrdup(audio_track_text.array);
+			dstr_free(&audio_track_text);
+
+			status->encoder_codec = bstrdup(
+				strstr(encoder_id ? encoder_id : "", "appleproreshw") ||
+						strstr(encoder_id ? encoder_id : "", "apcn") ||
+						strstr(encoder_id ? encoder_id : "", "prores")
+					? "ProRes 422"
+				: strstr(encoder_id ? encoder_id : "", "hevc") ||
+						strstr(encoder_id ? encoder_id : "", "HEVC")
+					? "HEVC"
+				: strstr(encoder_id ? encoder_id : "", "av1")
+					? "AV1"
+				: "H.264");
+		}
+
+		obs_data_release(source_settings);
+	}
+
+	if (context->fileOutput) {
+		status->total_frames = obs_output_get_total_frames(context->fileOutput);
+		status->dropped_frames = obs_output_get_frames_dropped(context->fileOutput);
+		const char *error = obs_output_get_last_error(context->fileOutput);
+		if (error && *error)
+			status->last_error = bstrdup(error);
+
+		obs_data_t *output_settings = obs_output_get_settings(context->fileOutput);
+		if (output_settings) {
+			const char *path = obs_data_get_string(output_settings, "path");
+			if (path && *path)
+				status->output_path = bstrdup(path);
+			obs_data_release(output_settings);
+		}
+	}
+
+	if (!status->output_path && context->pending_file_path.array)
+		status->output_path = bstrdup(context->pending_file_path.array);
+
+	return true;
+}
 
 static void run_queued(obs_task_t task, void *param)
 {
@@ -1633,6 +1844,8 @@ static void update_task(void *param)
 	obs_source_update(context->source, NULL);
 }
 
+static void frontend_event(enum obs_frontend_event event, void *data);
+
 static void frontend_event(enum obs_frontend_event event, void *data)
 {
 	struct source_record_filter_context *context = data;
@@ -1656,10 +1869,8 @@ static void frontend_event(enum obs_frontend_event event, void *data)
 	} else if (event == OBS_FRONTEND_EVENT_EXIT || event == OBS_FRONTEND_EVENT_SCRIPTING_SHUTDOWN) {
 		context->closing = true;
 		context->exiting = true;
-		obs_source_update(context->source, NULL);
 	} else if (event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP) {
 		context->closing = true;
-		obs_source_update(context->source, NULL);
 	}
 }
 
@@ -1691,7 +1902,6 @@ static void source_record_filter_destroy(void *data)
 			obs_source_dec_showing(parent);
 		context->output_active = false;
 	}
-	obs_frontend_remove_event_callback(frontend_event, context);
 
 	stop_output_sync(context, context->fileOutput);
 	stop_output_sync(context, context->streamOutput);
@@ -2496,7 +2706,6 @@ static void source_record_filter_filter_remove(void *data, obs_source_t *parent)
 	while (os_atomic_load_long(&context->active_stop_threads) > 0) {
 		os_sleep_ms(10);
 	}
-	obs_frontend_remove_event_callback(frontend_event, context);
 }
 
 struct obs_source_info source_record_filter_info = {
@@ -3240,6 +3449,7 @@ bool obs_module_load(void)
 	obs_websocket_vendor_register_request(vendor, "replay_buffer_save", websocket_save_replay_buffer, NULL);
 	obs_websocket_vendor_register_request(vendor, "stream_start", websocket_start_stream, NULL);
 	obs_websocket_vendor_register_request(vendor, "stream_stop", websocket_stop_stream, NULL);
+	source_record_status_ui_init();
 
 	return true;
 }

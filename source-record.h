@@ -1,0 +1,56 @@
+/* Source Record status API shared by the plugin and status window. */
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct source_record_status {
+	char *source_name;
+	char *parent_name;
+	char *filter_name;
+	char *output_path;
+	char *last_error;
+	char *view_format;
+	char *encoder_name;
+	char *encoder_codec;
+	char *audio_name;
+	char *container_format;
+	char *scaled_resolution;
+	bool filter_enabled;
+	bool record_requested;
+	bool stream_requested;
+	bool replay_requested;
+	bool file_output_active;
+	bool file_output_starting;
+	bool file_output_stopping;
+	bool stream_output_active;
+	bool stream_output_starting;
+	bool stream_output_stopping;
+	bool replay_output_active;
+	bool replay_output_starting;
+	bool replay_output_stopping;
+	bool encoder_active;
+	bool view_ready;
+	uint32_t width;
+	uint32_t height;
+	uint64_t total_frames;
+	uint64_t dropped_frames;
+	int start_failures;
+	uint64_t next_retry_ns;
+};
+
+size_t source_record_status_count(void);
+bool source_record_status_get(size_t index, struct source_record_status *status);
+void source_record_status_free(struct source_record_status *status);
+
+void source_record_status_ui_init(void);
+void source_record_status_ui_unload(void);
+
+#ifdef __cplusplus
+}
+#endif
