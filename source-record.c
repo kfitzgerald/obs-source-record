@@ -75,6 +75,7 @@ struct source_record_filter_context {
 	struct dstr pending_file_directory;
 	struct dstr pending_file_formatting;
 	struct dstr pending_file_format;
+	struct dstr current_file_path;
 };
 
 DARRAY(obs_source_t *) source_record_filters;
@@ -287,8 +288,52 @@ bool source_record_status_get(size_t index, struct source_record_status *status)
 
 	if (!status->output_path && context->pending_file_path.array)
 		status->output_path = bstrdup(context->pending_file_path.array);
+	if (context->current_file_path.array)
+		status->output_path = bstrdup(context->current_file_path.array);
 
 	return true;
+}
+
+bool source_record_status_start(size_t index)
+{
+	if (index >= source_record_filters.num)
+		return false;
+	obs_source_t *filter = source_record_filters.array[index];
+	if (!filter)
+		return false;
+	obs_source_set_enabled(filter, true);
+	return true;
+}
+
+bool source_record_status_stop(size_t index)
+{
+	if (index >= source_record_filters.num)
+		return false;
+	obs_source_t *filter = source_record_filters.array[index];
+	if (!filter)
+		return false;
+	obs_source_set_enabled(filter, false);
+	return true;
+}
+
+bool source_record_status_split(size_t index)
+{
+	if (index >= source_record_filters.num)
+		return false;
+	obs_source_t *filter = source_record_filters.array[index];
+	if (!filter)
+		return false;
+	struct source_record_filter_context *context = obs_obj_get_data(filter);
+	if (!context || !context->fileOutput || !obs_output_active(context->fileOutput))
+		return false;
+	proc_handler_t *ph = obs_output_get_proc_handler(context->fileOutput);
+	if (!ph)
+		return false;
+	calldata_t cd;
+	calldata_init(&cd);
+	bool success = proc_handler_call(ph, "split_file", &cd);
+	calldata_free(&cd);
+	return success;
 }
 
 static void run_queued(obs_task_t task, void *param)
@@ -508,6 +553,7 @@ static void start_file_output_task(void *data)
 		dstr_free(&context->pending_file_directory);
 		dstr_free(&context->pending_file_formatting);
 		dstr_free(&context->pending_file_format);
+		dstr_free(&context->current_file_path);
 		blog(LOG_INFO, "Source Record: recording output started for '%s'",
 		     obs_source_get_name(context->source));
 		if (!context->output_active) {
@@ -572,6 +618,17 @@ struct stop_output {
 	enum output_type type;
 };
 
+static void source_record_file_changed(void *data, calldata_t *cd)
+{
+	struct source_record_filter_context *context = data;
+	if (!context)
+		return;
+	const char *next_file = calldata_string(cd, "next_file");
+	if (!next_file)
+		return;
+	dstr_copy(&context->current_file_path, next_file);
+}
+
 static void source_record_replay_saved(void *data, calldata_t *cd)
 {
 	struct source_record_filter_context *context = data;
@@ -632,6 +689,7 @@ static void stop_output_complete_task(void *data)
 				dstr_free(&context->pending_file_directory);
 				dstr_free(&context->pending_file_formatting);
 				dstr_free(&context->pending_file_format);
+				dstr_free(&context->current_file_path);
 			}
 			else if (so->type == OUTPUT_TYPE_STREAM)
 				context->stopping_stream_output = false;
@@ -1028,6 +1086,7 @@ static void start_file_output(struct source_record_filter_context *filter, obs_d
 
 	if (filter->pending_file_path.array)
 		ensure_directory(filter->pending_file_path.array);
+	dstr_copy(&filter->current_file_path, filter->pending_file_path.array);
 	obs_data_set_string(s, "path", filter->pending_file_path.array);
 	obs_data_set_string(s, "directory", obs_data_get_string(settings, "path"));
 	obs_data_set_string(s, "format", obs_data_get_string(settings, "filename_formatting"));
@@ -1123,6 +1182,10 @@ static void start_file_output(struct source_record_filter_context *filter, obs_d
 		if (filter->fileOutput && filter->remove_after_record) {
 			signal_handler_t *sh = obs_output_get_signal_handler(filter->fileOutput);
 			signal_handler_connect(sh, "stop", remove_filter, filter);
+		}
+		if (filter->fileOutput) {
+			signal_handler_t *sh = obs_output_get_signal_handler(filter->fileOutput);
+			signal_handler_connect(sh, "file_changed", source_record_file_changed, filter);
 		}
 	} else {
 		obs_output_update(filter->fileOutput, s);

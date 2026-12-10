@@ -47,6 +47,9 @@ struct source_record_status {
 size_t source_record_status_count(void);
 bool source_record_status_get(size_t index, struct source_record_status *status);
 void source_record_status_free(struct source_record_status *status);
+bool source_record_status_start(size_t index);
+bool source_record_status_stop(size_t index);
+bool source_record_status_split(size_t index);
 
 void source_record_status_ui_init(void);
 void source_record_status_ui_unload(void);
