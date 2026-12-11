@@ -266,6 +266,33 @@ void StatusDialog::refresh()
 			outputFile = QString::fromUtf8(
 				obs_module_text("SourceRecordStatusIdle"));
 		}
+		if (status.split_enabled) {
+			QString progress;
+			if (status.split_max_size_mb > 0) {
+				double sizePercent =
+					status.split_current_size_mb * 100.0 /
+					status.split_max_size_mb;
+				if (sizePercent > 100.0)
+					sizePercent = 100.0;
+				progress += QString::fromUtf8(
+						    obs_module_text("SourceRecordStatusSizePercent"))
+					    .arg(sizePercent, 0, 'f', 0);
+			}
+			if (status.split_max_time_sec > 0) {
+				double timePercent =
+					status.split_current_time_sec * 100.0 /
+					status.split_max_time_sec;
+				if (timePercent > 100.0)
+					timePercent = 100.0;
+				if (!progress.isEmpty())
+					progress += " / ";
+				progress += QString::fromUtf8(
+						    obs_module_text("SourceRecordStatusTimePercent"))
+					    .arg(timePercent, 0, 'f', 0);
+			}
+			if (!progress.isEmpty())
+				outputFile += "\n" + progress;
+		}
 		auto *outputFileItem = new QTableWidgetItem(outputFile);
 		outputFileItem->setTextAlignment(
 			Qt::Alignment(Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap));
@@ -279,7 +306,7 @@ void StatusDialog::refresh()
 					    ? QString::fromUtf8(status.last_error)
 					    : QString();
 		QString state =
-			QString("%1|%2|%3|%4|%5|%6|%7|%8")
+			QString("%1|%2|%3|%4|%5|%6|%7|%8|%9|%10")
 				.arg(status.filter_enabled ? 1 : 0)
 				.arg(status.file_output_active ? 1 : 0)
 				.arg(status.stream_output_active ? 1 : 0)
@@ -287,11 +314,14 @@ void StatusDialog::refresh()
 				.arg(status.view_rebuild_pending ? 1 : 0)
 				.arg(status.encoder_mismatch ? 1 : 0)
 				.arg(status.start_failures)
-				.arg(errorText);
+				.arg(errorText)
+				.arg(status.split_count)
+				.arg(status.split_reason ? QString::fromUtf8(status.split_reason)
+							 : QString());
 		QString previous = previousState_.value(historyKey);
 		if (!previous.isEmpty()) {
 			QStringList old = previous.split('|');
-			if (old.size() >= 8) {
+			if (old.size() >= 10) {
 				QString historyName = source + " \u2192 " + filter;
 				if (old[0].toInt() != (status.filter_enabled ? 1 : 0))
 					appendHistory(historyName + ": " +
@@ -328,6 +358,37 @@ void StatusDialog::refresh()
 						      QString::fromUtf8(obs_module_text(
 							      "SourceRecordStatusError")) +
 						      ": " + errorText);
+				const uint64_t previousSplitCount =
+					static_cast<uint64_t>(old[8].toULongLong());
+				if (status.split_count > previousSplitCount &&
+				    status.split_count > 0) {
+					QString reason =
+						status.split_reason
+							? QString::fromUtf8(status.split_reason)
+							: QString();
+					QString reasonText;
+					if (reason == "size")
+						reasonText = QString::fromUtf8(
+							obs_module_text(
+								"SourceRecordStatusSplitBySize"));
+					else if (reason == "time")
+						reasonText = QString::fromUtf8(
+							obs_module_text(
+								"SourceRecordStatusSplitByTime"));
+					else if (reason == "manual")
+						reasonText = QString::fromUtf8(
+							obs_module_text(
+								"SourceRecordStatusSplitRequested"));
+					else if (reason == "automatic")
+						reasonText = QString::fromUtf8(
+							obs_module_text(
+								"SourceRecordStatusSplitAutomatic"));
+					else
+						reasonText = QString::fromUtf8(
+							obs_module_text(
+								"SourceRecordStatusSplitRequested"));
+					appendHistory(historyName + ": " + reasonText);
+				}
 			}
 		}
 		previousState_[historyKey] = state;
@@ -378,11 +439,8 @@ void StatusDialog::refresh()
 			else
 				source_record_status_start(i);
 		});
-		connect(split, &QPushButton::clicked, [i, source, filter, this]() {
-			if (source_record_status_split(i))
-				appendHistory(source + " \u2192 " + filter + ": " +
-					      QString::fromUtf8(obs_module_text(
-						      "SourceRecordStatusSplitRequested")));
+		connect(split, &QPushButton::clicked, [i]() {
+			source_record_status_split(i);
 		});
 		connect(folder, &QPushButton::clicked, [path]() {
 			if (!path.isEmpty())

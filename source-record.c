@@ -5,6 +5,7 @@
 #include <util/platform.h>
 #include <util/threading.h>
 #include <util/dstr.h>
+#include <sys/stat.h>
 #include "version.h"
 #include "obs-websocket-api.h"
 #include "source-record.h"
@@ -76,6 +77,10 @@ struct source_record_filter_context {
 	struct dstr pending_file_formatting;
 	struct dstr pending_file_format;
 	struct dstr current_file_path;
+	uint64_t split_start_ns;
+	uint64_t split_count;
+	struct dstr split_reason;
+	bool manual_split_pending;
 };
 
 DARRAY(obs_source_t *) source_record_filters;
@@ -120,6 +125,7 @@ void source_record_status_free(struct source_record_status *status)
 	bfree(status->container_format);
 	bfree(status->scaled_resolution);
 	bfree(status->wanted_view_format);
+	bfree(status->split_reason);
 	memset(status, 0, sizeof(*status));
 }
 
@@ -179,8 +185,24 @@ bool source_record_status_get(size_t index, struct source_record_status *status)
 		status->wanted_view_format =
 			bstrdup(get_video_format_name(context->wanted_view_format));
 
+	status->split_count = context->split_count;
+	if (context->split_reason.array)
+		status->split_reason = bstrdup(context->split_reason.array);
+
 	obs_data_t *source_settings = obs_source_get_settings(context->source);
 	if (source_settings) {
+		const int64_t max_size_mb =
+			obs_data_get_int(source_settings, "max_size_mb");
+		const int64_t max_time_sec =
+			obs_data_get_int(source_settings, "max_time_sec");
+		status->split_max_size_mb =
+			max_size_mb > 0 ? (uint64_t)max_size_mb : 0;
+		status->split_max_time_sec =
+			max_time_sec > 0 ? (uint64_t)max_time_sec : 0;
+		status->split_enabled =
+			obs_data_get_bool(source_settings, "split_file") &&
+			(status->split_max_size_mb > 0 ||
+			 status->split_max_time_sec > 0);
 		const char *container = obs_data_get_string(source_settings, "rec_format");
 		if (container && *container)
 			status->container_format = bstrdup(container);
@@ -299,6 +321,24 @@ bool source_record_status_get(size_t index, struct source_record_status *status)
 	if (context->fileOutput) {
 		status->total_frames = obs_output_get_total_frames(context->fileOutput);
 		status->dropped_frames = obs_output_get_frames_dropped(context->fileOutput);
+		if (status->file_output_active) {
+			if (context->current_file_path.array) {
+				struct stat st;
+				if (os_stat(context->current_file_path.array,
+					    &st) == 0)
+					status->split_current_size_mb =
+						(uint64_t)(st.st_size /
+							   (1024 * 1024));
+			}
+
+			if (context->split_start_ns) {
+				const uint64_t now = os_gettime_ns();
+				if (now > context->split_start_ns)
+					status->split_current_time_sec =
+						(now - context->split_start_ns) /
+						1000000000ULL;
+			}
+		}
 		const char *error = obs_output_get_last_error(context->fileOutput);
 		if (error && *error)
 			status->last_error = bstrdup(error);
@@ -359,6 +399,8 @@ bool source_record_status_split(size_t index)
 	calldata_init(&cd);
 	bool success = proc_handler_call(ph, "split_file", &cd);
 	calldata_free(&cd);
+	if (success)
+		context->manual_split_pending = true;
 	return success;
 }
 
@@ -581,7 +623,10 @@ static void start_file_output_task(void *data)
 		dstr_free(&context->pending_file_directory);
 		dstr_free(&context->pending_file_formatting);
 		dstr_free(&context->pending_file_format);
-		dstr_free(&context->current_file_path);
+		context->split_start_ns = os_gettime_ns();
+		context->split_count = 0;
+		context->manual_split_pending = false;
+		dstr_copy(&context->split_reason, "");
 		blog(LOG_INFO, "Source Record: recording output started for '%s'", filter_name);
 		if (!context->output_active) {
 			context->output_active = true;
@@ -653,11 +698,65 @@ static void source_record_file_changed(void *data, calldata_t *cd)
 	const char *next_file = calldata_string(cd, "next_file");
 	if (!next_file)
 		return;
+
+	const char *reason = "manual";
+	if (!context->manual_split_pending) {
+		uint64_t old_size_mb = 0;
+		if (context->current_file_path.array) {
+			struct stat st;
+			if (os_stat(context->current_file_path.array, &st) == 0)
+				old_size_mb =
+					(uint64_t)(st.st_size / (1024 * 1024));
+		}
+
+		obs_data_t *settings = obs_source_get_settings(context->source);
+		const int64_t max_size_mb =
+			settings ? obs_data_get_int(settings, "max_size_mb") : 0;
+		const int64_t max_time_sec =
+			settings ? obs_data_get_int(settings, "max_time_sec") : 0;
+		if (settings)
+			obs_data_release(settings);
+
+		uint64_t elapsed_sec = 0;
+		if (context->split_start_ns) {
+			const uint64_t now = os_gettime_ns();
+			if (now > context->split_start_ns)
+				elapsed_sec =
+					(now - context->split_start_ns) /
+					1000000000ULL;
+		}
+
+		if (max_size_mb > 0 &&
+		    old_size_mb >= (uint64_t)max_size_mb)
+			reason = "size";
+		else if (max_time_sec > 0 &&
+			 elapsed_sec >= (uint64_t)max_time_sec)
+			reason = "time";
+		else if (max_size_mb > 0 && max_time_sec <= 0)
+			reason = "size";
+		else if (max_time_sec > 0 && max_size_mb <= 0)
+			reason = "time";
+		else if (max_size_mb > 0 && max_time_sec > 0) {
+			double size_ratio =
+				(double)old_size_mb / (double)max_size_mb;
+			double time_ratio =
+				(double)elapsed_sec / (double)max_time_sec;
+			reason = size_ratio >= time_ratio ? "size" : "time";
+		} else {
+			reason = "automatic";
+		}
+	}
+
+	context->split_count++;
+	dstr_copy(&context->split_reason, reason);
+	context->split_start_ns = os_gettime_ns();
+	context->manual_split_pending = false;
 	dstr_copy(&context->current_file_path, next_file);
 	char filter_name[512];
 	get_filter_log_name(context, filter_name, sizeof(filter_name));
-	blog(LOG_INFO, "Source Record: split file changed for '%s': %s",
-	     filter_name, next_file);
+	blog(LOG_INFO,
+	     "Source Record: split file changed for '%s': %s (%s)",
+	     filter_name, next_file, reason);
 }
 
 static void source_record_replay_saved(void *data, calldata_t *cd)
@@ -721,6 +820,7 @@ static void stop_output_complete_task(void *data)
 				dstr_free(&context->pending_file_formatting);
 				dstr_free(&context->pending_file_format);
 				dstr_free(&context->current_file_path);
+				dstr_free(&context->split_reason);
 			}
 			else if (so->type == OUTPUT_TYPE_STREAM)
 				context->stopping_stream_output = false;
@@ -1130,9 +1230,13 @@ static void start_file_output(struct source_record_filter_context *filter, obs_d
 	obs_data_set_string(s, "directory", obs_data_get_string(settings, "path"));
 	obs_data_set_string(s, "format", obs_data_get_string(settings, "filename_formatting"));
 	obs_data_set_string(s, "extension", GetFormatExt(format));
-	obs_data_set_bool(s, "split_file", obs_data_get_bool(settings, "split_file"));
-	obs_data_set_int(s, "max_size_mb", obs_data_get_int(settings, "max_size_mb"));
-	obs_data_set_int(s, "max_time_sec", obs_data_get_int(settings, "max_time_sec"));
+	const int64_t max_size_mb = obs_data_get_int(settings, "max_size_mb");
+	const int64_t max_time_sec = obs_data_get_int(settings, "max_time_sec");
+	const bool split_enabled = obs_data_get_bool(settings, "split_file") &&
+				   (max_size_mb > 0 || max_time_sec > 0);
+	obs_data_set_bool(s, "split_file", split_enabled);
+	obs_data_set_int(s, "max_size_mb", split_enabled ? max_size_mb : 0);
+	obs_data_set_int(s, "max_time_sec", split_enabled ? max_time_sec : 0);
 
 	const char *output_id = "ffmpeg_muxer";
 	if (strcmp(format, "hybrid_mp4") == 0) {
@@ -2072,6 +2176,8 @@ static void source_record_filter_destroy(void *data)
 	dstr_free(&context->pending_file_directory);
 	dstr_free(&context->pending_file_formatting);
 	dstr_free(&context->pending_file_format);
+	dstr_free(&context->current_file_path);
+	dstr_free(&context->split_reason);
 	context->source = NULL;
 	bfree(context);
 }
@@ -2133,6 +2239,25 @@ static bool source_record_unpause_hotkey(void *data, obs_hotkey_pair_id id, obs_
 	return true;
 }
 
+static bool source_record_request_manual_split(
+	struct source_record_filter_context *context)
+{
+	if (!context || !context->fileOutput)
+		return false;
+
+	proc_handler_t *ph = obs_output_get_proc_handler(context->fileOutput);
+	if (!ph)
+		return false;
+
+	calldata_t cd;
+	calldata_init(&cd);
+	bool success = proc_handler_call(ph, "split_file", &cd);
+	calldata_free(&cd);
+	if (success)
+		context->manual_split_pending = true;
+	return success;
+}
+
 static void source_record_split_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
 {
 	UNUSED_PARAMETER(id);
@@ -2140,13 +2265,7 @@ static void source_record_split_hotkey(void *data, obs_hotkey_id id, obs_hotkey_
 	if (!pressed)
 		return;
 	struct source_record_filter_context *context = data;
-	if (!context->fileOutput)
-		return;
-	proc_handler_t *ph = obs_output_get_proc_handler(context->fileOutput);
-	struct calldata cd;
-	calldata_init(&cd);
-	proc_handler_call(ph, "split_file", &cd);
-	calldata_free(&cd);
+	source_record_request_manual_split(context);
 }
 
 static void source_record_chapter_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
@@ -2487,14 +2606,7 @@ static bool source_record_split_button(obs_properties_t *props, obs_property_t *
 	UNUSED_PARAMETER(props);
 	UNUSED_PARAMETER(property);
 	struct source_record_filter_context *context = data;
-	if (!context->fileOutput)
-		return false;
-	proc_handler_t *ph = obs_output_get_proc_handler(context->fileOutput);
-	struct calldata cd;
-	calldata_init(&cd);
-	proc_handler_call(ph, "split_file", &cd);
-	calldata_free(&cd);
-	return true;
+	return source_record_request_manual_split(context);
 }
 
 bool output_exists(const char *id)
@@ -3036,6 +3148,7 @@ static bool split_record_source(obs_source_t *source, obs_data_t *request_data, 
 		return false;
 	}
 	calldata_free(&cd);
+	context->manual_split_pending = true;
 	return true;
 }
 

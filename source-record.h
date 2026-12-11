@@ -45,6 +45,13 @@ struct source_record_status {
 	uint64_t dropped_frames;
 	int start_failures;
 	uint64_t next_retry_ns;
+	bool split_enabled;
+	uint64_t split_current_size_mb;
+	uint64_t split_max_size_mb;
+	uint64_t split_current_time_sec;
+	uint64_t split_max_time_sec;
+	char *split_reason;
+	uint64_t split_count;
 };
 
 size_t source_record_status_count(void);
